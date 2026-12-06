@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           app=meeting-recorder/.build/iphoneos/Build/Products/Release-iphoneos/MeetingRecorder.app
-          xcrun lipo -verify_arch arm64 "$app/MeetingRecorder"
+          xcrun lipo "$app/MeetingRecorder" -verify_arch arm64
           test "$(/usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$app/Info.plist")" = audio
           ditto -c -k --keepParent "$app" MeetingRecorder-iPhone-unsigned.zip
       - uses: actions/upload-artifact@v4
