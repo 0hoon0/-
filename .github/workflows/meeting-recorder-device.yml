@@ -1,0 +1,33 @@
+name: Meeting Recorder iPhone device build
+on:
+  push:
+    branches: ['codex/meeting-recorder-ios']
+    paths:
+      - 'meeting-recorder/ios/**'
+      - '.github/workflows/meeting-recorder-device.yml'
+permissions:
+  contents: read
+
+jobs:
+  iphoneos-build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for iPhone hardware
+        run: |
+          xcodebuild -project meeting-recorder/ios/MeetingRecorder.xcodeproj \
+            -scheme MeetingRecorder -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath meeting-recorder/.build/iphoneos CODE_SIGNING_ALLOWED=NO build
+      - name: Verify and package unsigned device app
+        run: |
+          set -euo pipefail
+          app=meeting-recorder/.build/iphoneos/Build/Products/Release-iphoneos/MeetingRecorder.app
+          xcrun lipo -verify_arch arm64 "$app/MeetingRecorder"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$app/Info.plist")" = audio
+          ditto -c -k --keepParent "$app" MeetingRecorder-iPhone-unsigned.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeetingRecorder-iPhone-unsigned
+          path: MeetingRecorder-iPhone-unsigned.zip
+          if-no-files-found: error
