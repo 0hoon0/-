@@ -1,0 +1,26 @@
+name: Meeting Recorder iOS
+on:
+  push:
+    paths:
+      - 'meeting-recorder/**'
+      - '.github/workflows/meeting-recorder.yml'
+  pull_request:
+    paths:
+      - 'meeting-recorder/**'
+      - '.github/workflows/meeting-recorder.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulator-build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./meeting-recorder/scripts/ios.sh build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeetingRecorder-simulator
+          path: meeting-recorder/.build/ios/Build/Products/Debug-iphonesimulator/MeetingRecorder.app
+          if-no-files-found: error

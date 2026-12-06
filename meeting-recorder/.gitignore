@@ -1,0 +1,5 @@
+.env
+ios/Local.xcconfig
+ios/MeetingRecorder.xcodeproj/xcuserdata/
+ios/MeetingRecorder.xcodeproj/project.xcworkspace/xcuserdata/
+.build/

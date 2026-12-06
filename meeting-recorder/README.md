@@ -1,0 +1,49 @@
+# 회의록 · iPhone 업무용 녹음
+
+iOS 17 이상에서 실행하는 SwiftUI 앱입니다. 아이폰에 M4A 녹음을 먼저 저장합니다. 약 5초씩 서버에서 음성을 인식하고 번역해 화면에 표시합니다. 회의를 마치면 화자별 기록, 핵심 요약, 할 일, 전체 번역과 일정 후보를 확인할 수 있습니다.
+
+- 녹음을 시작한 뒤 화면을 잠가도 iOS 백그라운드 오디오 세션으로 녹음합니다. 통화나 오디오 입력 변경이 감지되면 현재 녹음을 종료하고 저장합니다.
+- 일정의 제목과 시간을 확인하고 **등록**을 누르면 Google Calendar의 기본 캘린더에 저장합니다. 참석자 초대는 발송하지 않습니다.
+- Google Drive를 연결하고 자동 저장을 켜면 녹음을 `회의 녹음/연도-월/`에 업로드합니다. 앱이 다시 활성화되면 아직 저장되지 않은 파일을 재시도합니다.
+- 인터넷 없이도 녹음과 재생을 할 수 있습니다. 분석 서버가 연결되면 회의 상세 화면에서 분석을 다시 시작할 수 있습니다. 실시간 자막은 녹음 당시의 네트워크 상태와 서버 응답 속도에 따라 지연될 수 있습니다.
+- 약 24MB 이상인 녹음 파일은 서버에서 구간으로 나누어 화자를 분리합니다. 이 경우 구간마다 화자 라벨을 독립적으로 매깁니다. 서버는 최대 128MiB 파일을 받습니다.
+
+## 아이폰에 설치
+
+Mac에 Xcode를 설치하면 포함된 `ios/MeetingRecorder.xcodeproj`를 바로 열 수 있습니다. 아래 명령으로 시뮬레이터용 빌드를 실행할 수 있습니다. 저장소의 GitHub Actions에도 같은 빌드가 등록되어 있습니다. 시뮬레이터 산출물은 Mac의 시뮬레이터에서 확인하는 용도입니다.
+
+```bash
+./scripts/ios.sh build
+```
+
+처음 한 번은 Xcode에 Apple 계정으로 로그인하고 아이폰을 Mac에 연결한 뒤, 아이폰에서 Mac을 신뢰하고 개발자 모드를 켭니다. Xcode의 **Devices and Simulators**에서 아이폰의 **Identifier**를 확인합니다. Apple 팀 ID와 고유한 Bundle Identifier를 지정하면 아래 명령이 개발용 서명 설정, 빌드, 기기 설치와 앱 실행을 수행합니다.
+
+```bash
+APPLE_TEAM_ID=YOUR_TEAM_ID DEVICE_UDID=YOUR_IPHONE_IDENTIFIER \
+BUNDLE_ID=com.yourcompany.meetingrecorder ./scripts/ios.sh install
+```
+
+또는 Xcode에서 **Signing & Capabilities**의 팀과 Bundle Identifier를 설정한 뒤 아이폰 대상으로 **Run**을 실행할 수 있습니다. 업무용 배포나 TestFlight에는 해당 Apple 개발자 계정과 배포 서명이 필요합니다.
+
+### Google Calendar와 Drive 연결
+
+Google Cloud 프로젝트에서 **Google Calendar API**와 **Google Drive API**를 사용 설정합니다. OAuth 동의 화면을 구성하고, 테스트 모드라면 로그인할 계정을 테스트 사용자로 추가합니다. 앱의 Bundle Identifier와 일치하는 **iOS OAuth 클라이언트**를 만든 뒤 Xcode의 타깃 Build Settings에서 `GOOGLE_CLIENT_ID`에 클라이언트 ID를, `GOOGLE_REVERSED_CLIENT_ID`에 역순 클라이언트 ID를 입력합니다. 예를 들어 ID가 `123-example.apps.googleusercontent.com`이면 역순 ID는 `com.googleusercontent.apps.123-example`입니다. 설치 명령에 `GOOGLE_CLIENT_ID`를 함께 지정하면 역순 ID를 자동으로 설정합니다. 아이폰에서 앱을 다시 실행하고 설정에서 두 서비스를 연결합니다. 기본 캘린더에 대한 일정 권한과 앱이 생성한 Drive 파일에 대한 권한을 각각 요청합니다.
+
+## 분석 서버
+
+Node.js 22 이상과 FFmpeg를 설치합니다. `OPENAI_API_KEY`와 32바이트 이상의 무작위 `RECORDER_TOKEN`을 호스팅 서비스의 비밀 설정에 넣습니다. 키는 서버에만 두고, 아이폰의 앱 설정에는 HTTPS 서버 주소와 연결 토큰만 입력합니다. 분석 서버에서 `api.openai.com`으로 HTTPS 연결할 수 있어야 합니다.
+
+```bash
+cd meeting-recorder
+./scripts/server.sh
+curl -fsS http://127.0.0.1:3100/health
+```
+
+`.env.example`을 `.env`로 복사해 로컬 실행값을 설정할 수 있습니다. 기본 서버는 `127.0.0.1:3100`에서만 수신합니다. 호스팅 환경에서는 HTTPS 프록시 뒤에 두고 필요할 경우 `HOST=0.0.0.0`과 `PORT`를 지정합니다. 서버를 공개 인터페이스에 바인딩할 때 토큰이 필요합니다. 프록시 본문 제한은 최대 파일 크기(128MiB), 요청 시간 제한은 긴 녹음의 처리 시간에 맞춥니다. 앱을 분석 서버에 연결하면 업무 음성이 분석을 위해 서버 및 OpenAI API로 전송됩니다. 실사용 전에 대상 데이터의 외부 전송이 조직 정책에 맞는지 확인합니다.
+
+## 실제 기기에서 확인할 항목
+
+1. 녹음을 시작해 아이폰을 30초 이상 잠급니다. 잠금 해제 후 녹음을 종료하고 재생해 잠금 중 발화까지 들어 있는지 확인합니다.
+2. 두 사람이 시간과 날짜가 명확한 외국어 회의를 녹음합니다. 녹음 중 자막과 번역, 종료 후 화자 라벨과 요약, 일정 후보를 확인합니다.
+3. 후보 하나를 승인하고 기본 캘린더에 정확한 날짜와 시간으로 등록됐는지 확인합니다. Drive 자동 저장을 켜고 새 녹음이 월별 폴더에 들어가는지 확인합니다.
+4. 비행기 모드에서 잠금 녹음을 확인합니다. 연결 복구 후 기존 파일을 분석하고, Drive 업로드가 재시도되는지 확인합니다.
