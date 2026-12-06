@@ -54,13 +54,14 @@ struct AppError: LocalizedError {
 }
 
 // AVAudioSession calls can block while iOS configures the hardware.
-final class AudioDevice {
+// The serial queue owns every access to capture and player.
+final class AudioDevice: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.meetingrecorder.audio-device", qos: .userInitiated)
     private var capture: AudioCapture?
     private var player: AVAudioPlayer?
 
-    func start(at url: URL, chunk: @escaping (Data) -> Void,
-               failure: @escaping (Error) -> Void, routeChanged: @escaping () -> Void) async throws {
+    func start(at url: URL, chunk: @escaping @Sendable (Data) -> Void,
+               failure: @escaping @Sendable (Error) -> Void, routeChanged: @escaping @Sendable () -> Void) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 do {
@@ -122,8 +123,8 @@ private final class AudioCapture {
     private var samplePhase = 0.0
     private var configurationObserver: NSObjectProtocol?
 
-    func start(at url: URL, chunk: @escaping (Data) -> Void,
-               failure: @escaping (Error) -> Void, routeChanged: @escaping () -> Void) throws {
+    func start(at url: URL, chunk: @escaping @Sendable (Data) -> Void,
+               failure: @escaping @Sendable (Error) -> Void, routeChanged: @escaping @Sendable () -> Void) throws {
         let session = AVAudioSession.sharedInstance()
         // The legacy allowBluetooth and current allowBluetoothHFP names use the same SDK flag.
         let bluetoothHeadsetInput = AVAudioSession.CategoryOptions(rawValue: 1 << 2)
