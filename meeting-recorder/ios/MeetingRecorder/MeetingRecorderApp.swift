@@ -8,7 +8,7 @@ import UserNotifications
 @MainActor
 struct MeetingRecorderApp: App {
     @UIApplicationDelegateAdaptor(CalendarNotifications.self) private var notifications
-    @StateObject private var model = Workspace()
+    @StateObject private var model = Workspace.shared
     @Environment(\.scenePhase) private var phase
     @State private var alertMessage = ""
     @State private var showingError = false
@@ -48,18 +48,19 @@ struct MeetingRecorderApp: App {
 }
 
 final class CalendarNotifications: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
-    @MainActor static weak var workspace: Workspace?
     private static let categoryID = "meeting-calendar-suggestion"
     private static let registerID = "register-meeting-event"
+    private static let declineID = "decline-meeting-event"
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        let register = UNNotificationAction(identifier: Self.registerID, title: "Google Calendar에 등록",
+        let register = UNNotificationAction(identifier: Self.registerID, title: "예",
                                             options: [.foreground, .authenticationRequired])
+        let decline = UNNotificationAction(identifier: Self.declineID, title: "아니오", options: [])
         center.setNotificationCategories([
-            UNNotificationCategory(identifier: Self.categoryID, actions: [register],
+            UNNotificationCategory(identifier: Self.categoryID, actions: [register, decline],
                                    intentIdentifiers: [], options: [])
         ])
         return true
@@ -116,9 +117,11 @@ final class CalendarNotifications: NSObject, UIApplicationDelegate, UNUserNotifi
 
     @MainActor private static func handleResponse(_ action: String, meeting: UUID, event: String) async {
         if action == registerID {
-            await workspace?.registerFromNotification(meeting: meeting, event: event)
+            await Workspace.shared.registerFromNotification(meeting: meeting, event: event)
+        } else if action == declineID {
+            Workspace.shared.declineNotificationSuggestion(meeting: meeting, event: event)
         } else if action == UNNotificationDefaultActionIdentifier {
-            workspace?.showNotificationSuggestion(meeting: meeting, event: event)
+            Workspace.shared.showNotificationSuggestion(meeting: meeting, event: event)
         }
     }
 }
@@ -170,8 +173,10 @@ struct Home: View {
         .alert("이 일정을 등록할까요?", isPresented: Binding(
             get: { model.calendarSuggestion != nil }, set: { if !$0 { model.calendarSuggestion = nil } }
         ), presenting: model.calendarSuggestion) { suggestion in
-            Button("나중에", role: .cancel) {}
-            Button("Google Calendar에 등록") {
+            Button("아니오", role: .cancel) {
+                model.declineNotificationSuggestion(meeting: suggestion.meeting, event: suggestion.event.id)
+            }
+            Button("예") {
                 Task { await model.registerFromNotification(meeting: suggestion.meeting, event: suggestion.event.id) }
             }
         } message: { suggestion in
@@ -242,8 +247,15 @@ struct Home: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("실시간 자막과 번역").font(.title2.bold())
             Text(model.liveStatus).font(.footnote).foregroundStyle(.secondary)
+            ForEach(model.liveDrafts.reversed()) { draft in
+                Text(draft.text).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             ForEach(model.lines.reversed()) { line in
                 VStack(alignment: .leading, spacing: 5) {
+                    if let speaker = line.speaker {
+                        Text("화자 \(speaker)").font(.caption.bold()).foregroundStyle(.mint)
+                    }
                     Text(line.translation.isEmpty ? line.text : line.translation).font(.body)
                     if line.translation != line.text && !line.translation.isEmpty {
                         Text(line.text).foregroundStyle(.secondary).font(.subheadline)

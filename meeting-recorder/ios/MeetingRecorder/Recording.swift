@@ -54,6 +54,7 @@ struct Meeting: Codable, Identifiable {
     var driveNameNeedsUpdate: Bool?
     var addedEvents: [String] = []
     var notifiedEvents: Set<String>?
+    var declinedEvents: Set<String>?
     var file: URL { Self.directory.appending(path: id.uuidString + ".m4a") }
     var recordingFilename: String {
         let formatter = DateFormatter()
@@ -88,11 +89,20 @@ struct RecordingExport: Transferable {
     }
 }
 
-struct LiveLine: Decodable, Identifiable {
+struct LiveLine: Identifiable {
+    var id: String
+    var window: Int
+    var speaker: String?
     var text: String
-    var translation: String
-    var id = UUID()
-    enum CodingKeys: String, CodingKey { case text, translation }
+    var translation = ""
+}
+
+struct LiveCaptionEvent: Decodable {
+    enum Kind: String, Decodable { case delta, segment, translation, warning }
+    var type: Kind
+    var id: String?
+    var speaker: String?
+    var text: String
 }
 
 struct AppError: LocalizedError {
@@ -181,6 +191,9 @@ private final class AudioCapture {
     private let lock = NSLock()
     private var file: AVAudioFile?
     private var samples = Data()
+    private var leadIn = Data()
+    private var voicedBytes = 0
+    private var silenceBytes = 0
     private var samplePhase = 0.0
     private var configurationObserver: NSObjectProtocol?
     private var paused = false
@@ -239,16 +252,40 @@ private final class AudioCapture {
         let stride = buffer.format.sampleRate / 16_000
         let frameCount = Int(buffer.frameLength)
         let channelStride = buffer.stride
+        var pcm = Data()
+        var energy: Float = 0
         while samplePhase < Double(frameCount) {
             let value = channel[Int(samplePhase) * channelStride]
+            energy += value * value
             var sample = Int16(max(-1, min(1, value)) * 32767).littleEndian
-            withUnsafeBytes(of: &sample) { samples.append(contentsOf: $0) }
+            withUnsafeBytes(of: &sample) { pcm.append(contentsOf: $0) }
             samplePhase += stride
         }
         samplePhase -= Double(frameCount)
-        if samples.count >= 16_000 * 2 * 5 {
-            chunk(Self.wav(samples))
+        guard !pcm.isEmpty else { return }
+
+        let bytesPerSecond = 32_000
+        let speaking = energy / Float(pcm.count / 2) >= 0.000_025
+        if speaking {
+            if samples.isEmpty {
+                samples = leadIn
+                leadIn.removeAll()
+            }
+            voicedBytes += pcm.count
+            silenceBytes = 0
+        } else if samples.isEmpty {
+            leadIn.append(pcm)
+            leadIn = Data(leadIn.suffix(bytesPerSecond / 8))
+            return
+        } else {
+            silenceBytes += pcm.count
+        }
+        samples.append(pcm)
+        if silenceBytes >= bytesPerSecond / 3 || samples.count >= bytesPerSecond * 2 {
+            if voicedBytes >= bytesPerSecond / 6 { chunk(Self.wav(samples)) }
             samples.removeAll(keepingCapacity: true)
+            voicedBytes = 0
+            silenceBytes = 0
         }
     }
 
@@ -256,6 +293,10 @@ private final class AudioCapture {
         if paused {
             lock.lock()
             self.paused = true
+            samples.removeAll(keepingCapacity: true)
+            leadIn.removeAll()
+            voicedBytes = 0
+            silenceBytes = 0
             lock.unlock()
             engine.pause()
         } else {

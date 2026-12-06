@@ -7,9 +7,11 @@ import UserNotifications
 
 @MainActor
 final class Workspace: ObservableObject {
+    static let shared = Workspace()
     @Published private(set) var meetings: [Meeting] = []
     @Published private(set) var active: Meeting?
     @Published private(set) var lines: [LiveLine] = []
+    @Published private(set) var liveDrafts: [LiveLine] = []
     @Published private(set) var starting = false
     @Published private(set) var finishing = false
     @Published private(set) var changingPause = false
@@ -49,7 +51,6 @@ final class Workspace: ObservableObject {
             guard let self else { return }
             try await self.setPaused(paused, for: id)
         }
-        CalendarNotifications.workspace = self
         do {
             try FileManager.default.createDirectory(at: Meeting.directory, withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
@@ -119,10 +120,11 @@ final class Workspace: ObservableObject {
         let meeting = Meeting(title: cleaned.isEmpty ? "새 회의" : cleaned, automaticTitle: cleaned.isEmpty,
                               source: source, target: target)
         startingRecording = meeting.id
-        let stream = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(5))
+        let stream = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(2))
         let service = api
         let liveEnabled = !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         lines = []
+        liveDrafts = []
         liveStatus = liveEnabled ? "음성을 기다리는 중" : "로컬 녹음 · 분석 서버를 연결하면 실시간 자막을 볼 수 있습니다."
         var audioStarted = false
         do {
@@ -165,20 +167,58 @@ final class Workspace: ObservableObject {
         Task { await CalendarNotifications.requestPermission() }
         live = Task { [weak self] in
             defer { stream.continuation.finish() }
-            for await audio in stream.stream {
-                guard !Task.isCancelled, let self, self.active?.id == meeting.id else { return }
-                do {
-                    let line = try await service.live(audio, meeting: meeting)
-                    guard !Task.isCancelled, self.active?.id == meeting.id else { return }
-                    if !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        self.lines.append(line)
-                        if self.lines.count > 150 { self.lines.removeFirst() }
-                        if self.recordingClock?.pausedAt == nil { self.liveStatus = "실시간 자막 · 약 5초 단위" }
+            await withTaskGroup(of: Void.self) { group in
+                var window = 0
+                for await audio in stream.stream {
+                    guard !Task.isCancelled else { return }
+                    if window >= 2 { await group.next() }
+                    let currentWindow = window
+                    window += 1
+                    group.addTask { [weak self] in
+                        await self?.showLiveCaptions(audio, service: service, meeting: meeting, window: currentWindow)
                     }
-                } catch {
-                    guard !Task.isCancelled, self.active?.id == meeting.id else { return }
-                    if self.recordingClock?.pausedAt == nil { self.liveStatus = error.localizedDescription }
                 }
+            }
+        }
+    }
+
+    private func showLiveCaptions(_ audio: Data, service: API, meeting: Meeting, window: Int) async {
+        defer {
+            if active?.id == meeting.id { liveDrafts.removeAll { $0.window == window } }
+        }
+        do {
+            try await service.live(audio, meeting: meeting) { event in
+                guard !Task.isCancelled, active?.id == meeting.id else { return }
+                if event.type == .warning {
+                    if recordingClock?.pausedAt == nil { liveStatus = event.text }
+                    return
+                }
+                guard let eventID = event.id else { return }
+                let id = "\(window)-\(eventID)"
+                switch event.type {
+                case .delta:
+                    if let index = liveDrafts.firstIndex(where: { $0.id == id }) {
+                        liveDrafts[index].text += event.text
+                    } else {
+                        liveDrafts.append(.init(id: id, window: window, text: event.text))
+                    }
+                case .segment:
+                    liveDrafts.removeAll { $0.id == id }
+                    lines.append(.init(id: id, window: window, speaker: event.speaker, text: event.text))
+                    lines.sort { $0.window < $1.window }
+                    if lines.count > 150 { lines.removeFirst(lines.count - 150) }
+                case .translation:
+                    if let index = lines.firstIndex(where: { $0.id == id }) {
+                        lines[index].translation = event.text
+                    }
+                case .warning:
+                    break
+                }
+                if recordingClock?.pausedAt == nil { liveStatus = "실시간 화자별 자막" }
+            }
+        } catch {
+            if !Task.isCancelled, active?.id == meeting.id, recordingClock?.pausedAt == nil {
+                liveStatus = error.localizedDescription
             }
         }
     }
@@ -266,7 +306,10 @@ final class Workspace: ObservableObject {
         }
         let unannounced = meetings.filter { meeting in
             guard let notified = meeting.notifiedEvents, let events = meeting.analysis?.events else { return false }
-            return events.contains { !notified.contains($0.id) && !meeting.addedEvents.contains($0.id) }
+            return events.contains {
+                !notified.contains($0.id) && !meeting.addedEvents.contains($0.id) &&
+                    meeting.declinedEvents?.contains($0.id) != true
+            }
         }
         for meeting in unannounced where !analyzing.contains(meeting.id) {
             await notifyAboutEvents(for: meeting.id)
@@ -385,16 +428,29 @@ final class Workspace: ObservableObject {
     }
 
     func registerFromNotification(meeting id: UUID, event eventID: String) async {
-        guard let event = meetings.first(where: { $0.id == id })?.analysis?.events.first(where: { $0.id == eventID })
-        else { return }
+        guard let meeting = meetings.first(where: { $0.id == id }),
+              meeting.declinedEvents?.contains(eventID) != true,
+              let event = meeting.analysis?.events.first(where: { $0.id == eventID }) else { return }
         if !scopes.contains(Google.calendar) { await restoreGoogle() }
         await add(event, meeting: id)
     }
 
     func showNotificationSuggestion(meeting id: UUID, event eventID: String) {
         guard let meeting = meetings.first(where: { $0.id == id }), !meeting.addedEvents.contains(eventID),
+              meeting.declinedEvents?.contains(eventID) != true,
               let event = meeting.analysis?.events.first(where: { $0.id == eventID }) else { return }
         calendarSuggestion = (id, event)
+    }
+
+    func declineNotificationSuggestion(meeting id: UUID, event eventID: String) {
+        do {
+            try update(id) {
+                var declined = $0.declinedEvents ?? []
+                declined.insert(eventID)
+                $0.declinedEvents = declined
+            }
+            CalendarNotifications.remove(meeting: id, event: eventID)
+        } catch { self.error = error.localizedDescription }
     }
 
     private func notifyAboutEvents(for id: UUID) async {
@@ -403,10 +459,12 @@ final class Workspace: ObservableObject {
         else { return }
         defer { notifying.remove(id) }
         var notified = meeting.notifiedEvents ?? []
-        for event in events where !meeting.addedEvents.contains(event.id) && !notified.contains(event.id) {
+        for event in events where !meeting.addedEvents.contains(event.id) && !notified.contains(event.id) &&
+            meeting.declinedEvents?.contains(event.id) != true {
             if await CalendarNotifications.send(event, meeting: id) {
                 notified.insert(event.id)
-                if meetings.first(where: { $0.id == id })?.addedEvents.contains(event.id) == true {
+                let current = meetings.first(where: { $0.id == id })
+                if current?.addedEvents.contains(event.id) == true || current?.declinedEvents?.contains(event.id) == true {
                     CalendarNotifications.remove(meeting: id, event: event.id)
                 }
             }

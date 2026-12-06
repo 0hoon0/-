@@ -47,9 +47,27 @@ struct API {
         guard result.ok else { throw AppError("분석 서버가 아직 준비되지 않았습니다.") }
     }
 
-    func live(_ audio: Data, meeting: Meeting) async throws -> LiveLine {
-        let request = try request("live", meeting: meeting, mime: "audio/wav")
-        return try decode(await URLSession.shared.upload(for: request, from: audio))
+    @MainActor
+    func live(_ audio: Data, meeting: Meeting, receive: (LiveCaptionEvent) -> Void) async throws {
+        var request = try request("live-stream", meeting: meeting, mime: "audio/wav")
+        request.httpBody = audio
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let status = (response as? HTTPURLResponse)?.statusCode else {
+            throw AppError("분석 서버에 연결할 수 없습니다.")
+        }
+        if status == 404 { throw AppError("실시간 화자 분리를 사용하려면 Mac의 분석 서버를 업데이트하세요.") }
+        if !(200..<300).contains(status) {
+            for try await line in bytes.lines {
+                let body = try? JSONDecoder().decode([String: String].self, from: Data(line.utf8))
+                throw AppError(body?["error"] ?? "실시간 자막 서비스에 연결할 수 없습니다.")
+            }
+            throw AppError("실시간 자막 서비스에 연결할 수 없습니다.")
+        }
+        let decoder = JSONDecoder()
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            receive(try decoder.decode(LiveCaptionEvent.self, from: Data(line.utf8)))
+        }
     }
 
     func analyze(_ meeting: Meeting) async throws -> Analysis {
@@ -68,10 +86,10 @@ struct API {
         parts.queryItems = [
             .init(name: "source", value: meeting.source), .init(name: "target", value: meeting.target),
             .init(name: "at", value: ISO8601DateFormatter().string(from: meeting.started)),
-            .init(name: "tz", value: meeting.timeZone)
+            .init(name: "tz", value: meeting.timeZone), .init(name: "meeting", value: meeting.id.uuidString)
         ]
         guard let endpoint = parts.url else { throw AppError("분석 서버 주소가 올바르지 않습니다.") }
-        var request = URLRequest(url: endpoint, timeoutInterval: route == "live" ? 45 : 1_800)
+        var request = URLRequest(url: endpoint, timeoutInterval: route == "live-stream" ? 15 : 1_800)
         request.httpMethod = "POST"
         request.setValue(mime, forHTTPHeaderField: "Content-Type")
         authorize(&request)
