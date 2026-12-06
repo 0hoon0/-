@@ -47,3 +47,21 @@ curl -fsS http://127.0.0.1:3100/health
 2. 두 사람이 시간과 날짜가 명확한 외국어 회의를 녹음합니다. 녹음 중 자막과 번역, 종료 후 화자 라벨과 요약, 일정 후보를 확인합니다.
 3. 후보 하나를 승인하고 기본 캘린더에 정확한 날짜와 시간으로 등록됐는지 확인합니다. Drive 자동 저장을 켜고 새 녹음이 월별 폴더에 들어가는지 확인합니다.
 4. 비행기 모드에서 잠금 녹음을 확인합니다. 연결 복구 후 기존 파일을 분석하고, Drive 업로드가 재시도되는지 확인합니다.
+
+## TestFlight 자동 배포
+
+저장소는 iPhone용 arm64 빌드를 GitHub Actions에서 검증합니다. 이때 생성하는 unsigned 빌드는 배포에 앞서 기기용 바이너리를 확인하는 용도입니다.
+
+실제 설치용 TestFlight 빌드를 만들려면 Apple Developer Program 팀에서 앱의 Bundle ID를 등록하고, 같은 ID로 App Store Connect 앱 레코드를 한 번 생성합니다. GitHub 저장소에 `meeting-recorder-testflight` 환경을 만들고 배포 가능 태그와 승인자를 설정합니다. 아래 항목은 이 환경의 **Secrets** 또는 **Variables**에 저장합니다.
+
+| 종류 | 이름 | 값 |
+| --- | --- | --- |
+| Secret | `IOS_DISTRIBUTION_P12_B64` | Apple Distribution 인증서와 개인키를 담은 .p12를 Base64로 인코딩한 값 |
+| Secret | `IOS_DISTRIBUTION_P12_PASSWORD` | .p12 암호 |
+| Secret | `IOS_APPSTORE_PROFILE_B64` | 이 앱의 App Store Connect 프로비저닝 프로파일을 Base64로 인코딩한 값 |
+| Secret | `ASC_API_KEY_P8_B64` | App Store Connect 팀 API 키 .p8을 Base64로 인코딩한 값 |
+| Variable | `ASC_API_KEY_ID` | API 키 ID |
+| Variable | `ASC_ISSUER_ID` | API 키 발급자 ID |
+| Variable | `GOOGLE_CLIENT_ID` | Google 연결이 필요한 경우, 같은 Bundle ID로 만든 iOS OAuth 클라이언트 ID |
+
+설정이 준비된 후 배포할 커밋에 `meeting-recorder-testflight-vX.Y.Z` 태그를 푸시하면 GitHub Actions가 해당 버전으로 서명하고 App Store Connect에 업로드합니다. 업로드 후 처리된 빌드를 App Store Connect의 TestFlight 내부 테스터 그룹에 추가하면 초대받은 사용자가 아이폰의 TestFlight 앱에서 설치할 수 있습니다. 실제 녹음은 아이폰에서 위 확인 절차대로 검증합니다.
