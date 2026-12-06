@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreTransferable
 import Foundation
+import UniformTypeIdentifiers
 
 struct Segment: Codable, Identifiable {
     var speaker: String
@@ -15,9 +17,21 @@ struct MeetingEvent: Codable, Identifiable {
     var end: String
     var evidence: String
     var id: String { "\(start)-\(end)-\(title)" }
+
+    var formattedTime: String {
+        let parser = ISO8601DateFormatter()
+        guard let from = parser.date(from: start), let to = parser.date(from: end) else {
+            return start + " – " + end
+        }
+        let formatter = DateIntervalFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter.string(from: from, to: to)
+    }
 }
 
 struct Analysis: Codable {
+    var title: String?
     var segments: [Segment]
     var summary: [String]
     var actions: [String]
@@ -29,16 +43,49 @@ struct Analysis: Codable {
 struct Meeting: Codable, Identifiable {
     var id = UUID()
     var title: String
+    var automaticTitle: Bool?
     var started = Date()
     var timeZone = TimeZone.current.identifier
     var source: String
     var target: String
     var analysis: Analysis?
+    var pendingAutomaticAnalysis: Bool?
     var uploaded = false
+    var driveNameNeedsUpdate: Bool?
     var addedEvents: [String] = []
+    var notifiedEvents: Set<String>?
     var file: URL { Self.directory.appending(path: id.uuidString + ".m4a") }
+    var recordingFilename: String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: timeZone)
+        formatter.dateFormat = "yyyy-MM-dd HHmm"
+        let disallowed = CharacterSet(charactersIn: "/\\:").union(.controlCharacters)
+        let safeTitle = title.components(separatedBy: disallowed).joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let filenameTitle = safeTitle.isEmpty ? "회의 녹음" : String(safeTitle.prefix(60))
+        return formatter.string(from: started) + " " + filenameTitle + ".m4a"
+    }
     static let directory = URL.documentsDirectory.appending(path: "Meetings", directoryHint: .isDirectory)
     static let index = directory.appending(path: "index.json")
+}
+
+struct RecordingExport: Transferable {
+    let meeting: Meeting
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .mpeg4Audio) { item in
+            let directory = FileManager.default.temporaryDirectory
+                .appending(path: item.meeting.id.uuidString, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let namedFile = directory.appending(path: item.meeting.recordingFilename)
+            if !FileManager.default.fileExists(atPath: namedFile.path) {
+                try FileManager.default.linkItem(at: item.meeting.file, to: namedFile)
+            }
+            return SentTransferredFile(namedFile)
+        }
+    }
 }
 
 struct LiveLine: Decodable, Identifiable {
@@ -88,6 +135,20 @@ final class AudioDevice: @unchecked Sendable {
         }
     }
 
+    func setPaused(_ paused: Bool) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    guard let capture = self.capture else { throw AppError("진행 중인 녹음이 없습니다.") }
+                    try capture.setPaused(paused)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     func play(_ url: URL) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
@@ -122,6 +183,7 @@ private final class AudioCapture {
     private var samples = Data()
     private var samplePhase = 0.0
     private var configurationObserver: NSObjectProtocol?
+    private var paused = false
 
     func start(at url: URL, chunk: @escaping @Sendable (Data) -> Void,
                failure: @escaping @Sendable (Error) -> Void, routeChanged: @escaping @Sendable () -> Void) throws {
@@ -166,7 +228,7 @@ private final class AudioCapture {
     private func consume(_ buffer: AVAudioPCMBuffer, chunk: (Data) -> Void, failure: (Error) -> Void) {
         lock.lock()
         defer { lock.unlock() }
-        guard let file else { return }
+        guard !paused, let file else { return }
         do { try file.write(from: buffer) }
         catch {
             self.file = nil
@@ -187,6 +249,21 @@ private final class AudioCapture {
         if samples.count >= 16_000 * 2 * 5 {
             chunk(Self.wav(samples))
             samples.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func setPaused(_ paused: Bool) throws {
+        if paused {
+            lock.lock()
+            self.paused = true
+            lock.unlock()
+            engine.pause()
+        } else {
+            try AVAudioSession.sharedInstance().setActive(true)
+            try engine.start()
+            lock.lock()
+            self.paused = false
+            lock.unlock()
         }
     }
 

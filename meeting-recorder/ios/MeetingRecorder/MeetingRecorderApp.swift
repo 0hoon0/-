@@ -2,10 +2,12 @@ import AVFoundation
 import Combine
 import GoogleSignIn
 import SwiftUI
+import UserNotifications
 
 @main
 @MainActor
 struct MeetingRecorderApp: App {
+    @UIApplicationDelegateAdaptor(CalendarNotifications.self) private var notifications
     @StateObject private var model = Workspace()
     @Environment(\.scenePhase) private var phase
     @State private var alertMessage = ""
@@ -20,11 +22,11 @@ struct MeetingRecorderApp: App {
                 .task {
                     await model.removeStaleRecordingActivities()
                     await model.restoreGoogle()
-                    await model.uploadPending()
+                    await model.finishPendingRecordings()
                 }
                 .onOpenURL { url in _ = GIDSignIn.sharedInstance.handle(url) }
                 .onChange(of: phase) { _, value in
-                    if value == .active { Task { await model.uploadPending() } }
+                    if value == .active { Task { await model.finishPendingRecordings() } }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
                     guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -41,6 +43,82 @@ struct MeetingRecorderApp: App {
                 } message: {
                     Text(alertMessage)
                 }
+        }
+    }
+}
+
+final class CalendarNotifications: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    @MainActor static weak var workspace: Workspace?
+    private static let categoryID = "meeting-calendar-suggestion"
+    private static let registerID = "register-meeting-event"
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let register = UNNotificationAction(identifier: Self.registerID, title: "Google Calendar에 등록",
+                                            options: [.foreground, .authenticationRequired])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: Self.categoryID, actions: [register],
+                                   intentIdentifiers: [], options: [])
+        ])
+        return true
+    }
+
+    @MainActor static func requestPermission() async {
+        let center = UNUserNotificationCenter.current()
+        if await center.notificationSettings().authorizationStatus == .notDetermined {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound])
+        }
+    }
+
+    @MainActor static func send(_ event: MeetingEvent, meeting: UUID) async -> Bool {
+        let center = UNUserNotificationCenter.current()
+        let status = await center.notificationSettings().authorizationStatus
+        guard status == .authorized || status == .provisional else { return false }
+        let content = UNMutableNotificationContent()
+        content.title = "이 일정을 등록할까요?"
+        content.body = event.title + "\n" + event.formattedTime
+        content.sound = .default
+        content.categoryIdentifier = categoryID
+        content.userInfo = ["meeting": meeting.uuidString, "event": event.id]
+        let request = UNNotificationRequest(identifier: identifier(meeting: meeting, event: event.id),
+                                            content: content, trigger: nil)
+        do {
+            try await center.add(request)
+            return true
+        } catch { return false }
+    }
+
+    @MainActor static func remove(meeting: UUID, event: String) {
+        let key = identifier(meeting: meeting, event: event)
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [key])
+        center.removeDeliveredNotifications(withIdentifiers: [key])
+    }
+
+    private static func identifier(meeting: UUID, event: String) -> String {
+        SHA256Identifier.make(meeting.uuidString, Data(event.utf8))
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse) async {
+        let info = response.notification.request.content.userInfo
+        guard let rawID = info["meeting"] as? String, let id = UUID(uuidString: rawID),
+              let event = info["event"] as? String else { return }
+        await Self.handleResponse(response.actionIdentifier, meeting: id, event: event)
+    }
+
+    @MainActor private static func handleResponse(_ action: String, meeting: UUID, event: String) async {
+        if action == registerID {
+            await workspace?.registerFromNotification(meeting: meeting, event: event)
+        } else if action == UNNotificationDefaultActionIdentifier {
+            workspace?.showNotificationSuggestion(meeting: meeting, event: event)
         }
     }
 }
@@ -89,20 +167,36 @@ struct Home: View {
             .sheet(isPresented: $showSettings) { SettingsView() }
             .navigationDestination(for: UUID.self) { id in Detail(id: id) }
         }
+        .alert("이 일정을 등록할까요?", isPresented: Binding(
+            get: { model.calendarSuggestion != nil }, set: { if !$0 { model.calendarSuggestion = nil } }
+        ), presenting: model.calendarSuggestion) { suggestion in
+            Button("나중에", role: .cancel) {}
+            Button("Google Calendar에 등록") {
+                Task { await model.registerFromNotification(meeting: suggestion.meeting, event: suggestion.event.id) }
+            }
+        } message: { suggestion in
+            Text(suggestion.event.title + "\n" + suggestion.event.formattedTime)
+        }
     }
 
     private var recorder: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Image(systemName: "waveform").foregroundStyle(.mint)
-                Text(model.active == nil ? "새 녹음" : "녹음 중").font(.headline)
+                Text(model.active == nil ? "새 녹음" : (model.recordingClock?.pausedAt == nil ? "녹음 중" : "일시정지")).font(.headline)
                 Spacer()
-                if let meeting = model.active {
-                    Text(meeting.started, style: .timer).monospacedDigit().foregroundStyle(.red)
+                if let clock = model.recordingClock {
+                    Group {
+                        if let duration = clock.pausedDuration {
+                            Text(duration.formatted(.time(pattern: .minuteSecond)))
+                        } else {
+                            Text(clock.started, style: .timer)
+                        }
+                    }.monospacedDigit().foregroundStyle(.red)
                 }
             }
             if model.active == nil {
-                TextField("회의 제목", text: $title).textFieldStyle(.roundedBorder)
+                TextField("회의 제목 (비워두면 자동 설정)", text: $title).textFieldStyle(.roundedBorder)
                 HStack {
                     Picker("원본", selection: $source) {
                         Text("자동 감지").tag("auto")
@@ -113,13 +207,20 @@ struct Home: View {
                         ForEach(languages) { Text($0.name).tag($0.id) }
                     }.accessibilityLabel("번역 언어")
                 }
-            } else {
-                Text(model.active?.title ?? "").font(.title3.bold())
-                Label("화면을 잠가도 녹음이 계속됩니다", systemImage: "lock")
+            } else if let active = model.active {
+                Text(active.title).font(.title3.bold())
+                Label("잠금 화면에서도 녹음을 제어할 수 있습니다", systemImage: "lock")
                     .font(.footnote).foregroundStyle(.secondary)
                 if let notice = model.lockScreenNotice {
                     Text(notice).font(.footnote).foregroundStyle(.secondary)
                 }
+                let paused = model.recordingClock?.pausedAt != nil
+                Button(paused ? "녹음 재개" : "일시정지", systemImage: paused ? "play.fill" : "pause.fill") {
+                    Task {
+                        do { try await model.setPaused(!paused, for: active.id) }
+                        catch { model.error = error.localizedDescription }
+                    }
+                }.buttonStyle(.bordered).disabled(model.changingPause || model.finishing)
             }
             Button {
                 if model.active != nil { Task { await model.stop(); title = "" } }
@@ -193,12 +294,15 @@ struct Detail: View {
             List {
                 Section("녹음 파일") {
                     Button("재생 / 정지", systemImage: "play.circle") { Task { await model.play(meeting) } }
-                    if meeting.uploaded {
+                    ShareLink(item: RecordingExport(meeting: meeting), preview: SharePreview(meeting.recordingFilename)) {
+                        Label("녹음 파일 공유", systemImage: "square.and.arrow.up")
+                    }
+                    if meeting.uploaded && meeting.driveNameNeedsUpdate != true {
                         Label("Google Drive 저장 완료", systemImage: "checkmark.icloud")
                     } else {
                         Button("Google Drive에 저장", systemImage: "icloud.and.arrow.up") {
                             Task { await model.upload(id) }
-                        }.disabled(model.uploading.contains(id))
+                        }.disabled(model.uploading.contains(id) || model.analyzing.contains(id))
                     }
                     if model.uploading.contains(id) { ProgressView("업로드 중") }
                 }
@@ -224,7 +328,7 @@ struct Detail: View {
                         ForEach(analysis.events) { event in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(event.title).font(.headline)
-                                Text(eventTime(event)).font(.subheadline).foregroundStyle(.secondary)
+                                Text(event.formattedTime).font(.subheadline).foregroundStyle(.secondary)
                                 if !event.evidence.isEmpty {
                                     Text(event.evidence).font(.footnote).foregroundStyle(.secondary)
                                 }
@@ -268,20 +372,9 @@ struct Detail: View {
             ), presenting: pending) { event in
                 Button("등록") { Task { await model.add(event, meeting: id) } }
             } message: { event in
-                Text(event.title + "\n" + eventTime(event))
+                Text(event.title + "\n" + event.formattedTime)
             }
         }
-    }
-
-    private func eventTime(_ event: MeetingEvent) -> String {
-        let parser = ISO8601DateFormatter()
-        guard let start = parser.date(from: event.start), let end = parser.date(from: event.end) else {
-            return event.start + " – " + event.end
-        }
-        let formatter = DateIntervalFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: start, to: end)
     }
 
     private func elapsed(_ time: Double) -> String {
@@ -335,6 +428,18 @@ struct SettingsView: View {
                     Text("회의 녹음 폴더 안에서 녹음 월별로 파일을 정리합니다.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if !model.scopes.isEmpty { Button("Google 연결 해제") { model.disconnect() } }
+                }
+                Section("일정 등록 알림") {
+                    Button("아이폰 알림 설정", systemImage: "bell") {
+                        Task {
+                            let settings = await UNUserNotificationCenter.current().notificationSettings()
+                            if settings.authorizationStatus == .notDetermined {
+                                await CalendarNotifications.requestPermission()
+                            } else if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                                await UIApplication.shared.open(url)
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("설정")

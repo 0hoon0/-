@@ -6,44 +6,65 @@ import WidgetKit
 struct RecordingWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RecordingActivityAttributes.self) { context in
-            HStack(spacing: 16) {
-                Image(systemName: "mic.circle.fill").font(.title).foregroundStyle(.red)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("회의록 · 녹음 중").font(.headline)
-                    Text(context.state.started, style: .timer)
-                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(context.state.pausedAt == nil ? "회의록 · 녹음 중" : "회의록 · 일시정지",
+                          systemImage: statusIcon(context.state))
+                        .font(.headline)
+                    Spacer()
+                    elapsed(context.state).foregroundStyle(.secondary)
                 }
-                Spacer()
-                stopButton(context.attributes.meetingID)
+                controls(context)
             }
             .padding(16)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Label("녹음 중", systemImage: "mic.fill").foregroundStyle(.red)
+                    Label(context.state.pausedAt == nil ? "녹음 중" : "일시정지",
+                          systemImage: statusIcon(context.state))
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.started, style: .timer).monospacedDigit()
+                    elapsed(context.state)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    stopButton(context.attributes.meetingID)
+                    controls(context)
                 }
             } compactLeading: {
-                Image(systemName: "mic.fill").foregroundStyle(.red)
+                Image(systemName: statusIcon(context.state)).foregroundStyle(.red)
             } compactTrailing: {
-                Text(context.state.started, style: .timer).monospacedDigit().frame(maxWidth: 44)
+                elapsed(context.state).frame(maxWidth: 44)
             } minimal: {
-                Image(systemName: "mic.fill").foregroundStyle(.red)
+                Image(systemName: statusIcon(context.state)).foregroundStyle(.red)
             }
         }
     }
 
-    private func stopButton(_ id: UUID) -> some View {
-        Button(intent: StopRecordingIntent(meetingID: id)) {
-            Label("녹음 종료", systemImage: "stop.fill")
-                .font(.footnote.bold())
+    private func statusIcon(_ state: RecordingActivityAttributes.ContentState) -> String {
+        state.pausedAt == nil ? "mic.fill" : "pause.fill"
+    }
+
+    private func elapsed(_ state: RecordingActivityAttributes.ContentState) -> some View {
+        Group {
+            if let duration = state.pausedDuration {
+                Text(duration.formatted(.time(pattern: .minuteSecond)))
+            } else {
+                Text(state.started, style: .timer)
+            }
+        }.monospacedDigit()
+    }
+
+    private func controls(_ context: ActivityViewContext<RecordingActivityAttributes>) -> some View {
+        let id = context.attributes.meetingID
+        let isPaused = context.state.pausedAt != nil
+        return HStack {
+            Button(intent: SetRecordingPausedIntent(meetingID: id, paused: !isPaused)) {
+                Label(isPaused ? "녹음 재개" : "일시정지", systemImage: isPaused ? "play.fill" : "pause.fill")
+                    .frame(maxWidth: .infinity)
+            }.buttonStyle(.bordered)
+            Button(intent: StopRecordingIntent(meetingID: id)) {
+                Label("녹음 종료", systemImage: "stop.fill").frame(maxWidth: .infinity)
+            }.buttonStyle(.borderedProminent).tint(.red)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(.red)
+        .font(.footnote.bold())
     }
 }

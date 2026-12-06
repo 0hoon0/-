@@ -159,9 +159,15 @@ enum Google {
         let month = formatter.string(from: meeting.started)
         let parent = try await folder(month, key: "meeting-recorder-" + month, parent: root)
         let identifier = meeting.id.uuidString.lowercased()
-        if try await find(identifier, parent: parent) != nil { return }
-        formatter.dateFormat = "yyyy-MM-dd HHmm"
-        let name = formatter.string(from: meeting.started) + " " + meeting.title + ".m4a"
+        let name = meeting.recordingFilename
+        if let file = try await find(identifier, parent: parent) {
+            if meeting.driveNameNeedsUpdate == true {
+                _ = try await request("https://www.googleapis.com/drive/v3/files/" + file, scope: drive,
+                                      json: ["name": name], method: "PATCH")
+            }
+            return
+        }
+        guard !meeting.uploaded else { return }
         let (_, response) = try await request(
             "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
             scope: drive, json: ["name": name, "parents": [parent], "appProperties": ["meetingRecorderId": identifier]],
@@ -210,7 +216,8 @@ enum Google {
     }
 
     private static func request(_ endpoint: String, scope: String, json: [String: Any]? = nil,
-                                fields: [String: String] = [:], acceptConflict: Bool = false) async throws -> (Data, HTTPURLResponse) {
+                                fields: [String: String] = [:], acceptConflict: Bool = false,
+                                method: String = "POST") async throws -> (Data, HTTPURLResponse) {
         guard let user = GIDSignIn.sharedInstance.currentUser, user.grantedScopes?.contains(scope) == true else {
             throw AppError("설정에서 해당 Google 서비스를 연결하세요.")
         }
@@ -219,7 +226,7 @@ enum Google {
         request.setValue("Bearer " + refreshed.accessToken.tokenString, forHTTPHeaderField: "Authorization")
         for (name, value) in fields { request.setValue(value, forHTTPHeaderField: name) }
         if let json {
-            request.httpMethod = "POST"
+            request.httpMethod = method
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: json)
         }

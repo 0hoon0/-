@@ -3,6 +3,7 @@ import AVFoundation
 import GoogleSignIn
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @MainActor
 final class Workspace: ObservableObject {
@@ -11,11 +12,14 @@ final class Workspace: ObservableObject {
     @Published private(set) var lines: [LiveLine] = []
     @Published private(set) var starting = false
     @Published private(set) var finishing = false
+    @Published private(set) var changingPause = false
+    @Published private(set) var recordingClock: RecordingActivityAttributes.ContentState?
     @Published private(set) var lockScreenNotice: String?
     @Published private(set) var analyzing: Set<UUID> = []
     @Published private(set) var uploading: Set<UUID> = []
     @Published private(set) var adding: Set<String> = []
     @Published private(set) var scopes: [String] = []
+    @Published var calendarSuggestion: (meeting: UUID, event: MeetingEvent)?
     @Published var error: String?
     @Published var liveStatus = ""
     @Published var server = UserDefaults.standard.string(forKey: "analysisServer") ?? "" {
@@ -32,6 +36,7 @@ final class Workspace: ObservableObject {
     private var startingRecording: UUID?
     private var startupInterruption: String?
     private var uploadTail: Task<Void, Never>?
+    private var notifying: Set<UUID> = []
     private var indexReadable = true
     private var api: API { API(base: server, token: token) }
 
@@ -40,6 +45,11 @@ final class Workspace: ObservableObject {
             guard let self, self.active?.id == id else { return }
             await self.stop()
         }
+        RecordingActivityControl.setPaused = { [weak self] id, paused in
+            guard let self else { return }
+            try await self.setPaused(paused, for: id)
+        }
+        CalendarNotifications.workspace = self
         do {
             try FileManager.default.createDirectory(at: Meeting.directory, withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
@@ -106,7 +116,8 @@ final class Workspace: ObservableObject {
             return
         }
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let meeting = Meeting(title: cleaned.isEmpty ? "새 회의" : cleaned, source: source, target: target)
+        let meeting = Meeting(title: cleaned.isEmpty ? "새 회의" : cleaned, automaticTitle: cleaned.isEmpty,
+                              source: source, target: target)
         startingRecording = meeting.id
         let stream = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(5))
         let service = api
@@ -137,6 +148,7 @@ final class Workspace: ObservableObject {
             try persist(updated)
             meetings = updated
             active = meeting
+            recordingClock = .init(started: meeting.started)
         } catch {
             if audioStarted { await audio.stop() }
             stream.continuation.finish()
@@ -150,6 +162,7 @@ final class Workspace: ObservableObject {
             return
         }
         showRecordingActivity(for: meeting)
+        Task { await CalendarNotifications.requestPermission() }
         live = Task { [weak self] in
             defer { stream.continuation.finish() }
             for await audio in stream.stream {
@@ -160,14 +173,34 @@ final class Workspace: ObservableObject {
                     if !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         self.lines.append(line)
                         if self.lines.count > 150 { self.lines.removeFirst() }
-                        self.liveStatus = "실시간 자막 · 약 5초 단위"
+                        if self.recordingClock?.pausedAt == nil { self.liveStatus = "실시간 자막 · 약 5초 단위" }
                     }
                 } catch {
                     guard !Task.isCancelled, self.active?.id == meeting.id else { return }
-                    self.liveStatus = error.localizedDescription
+                    if self.recordingClock?.pausedAt == nil { self.liveStatus = error.localizedDescription }
                 }
             }
         }
+    }
+
+    func setPaused(_ paused: Bool, for id: UUID) async throws {
+        guard active?.id == id, var clock = recordingClock, !changingPause, !finishing,
+              paused == (clock.pausedAt == nil) else { return }
+        changingPause = true
+        defer { changingPause = false }
+        try await audio.setPaused(paused)
+        guard active?.id == id, !finishing else { return }
+        let now = Date()
+        if let pausedAt = clock.pausedAt {
+            clock.started = clock.started.addingTimeInterval(max(0, now.timeIntervalSince(pausedAt)))
+            clock.pausedAt = nil
+            liveStatus = "음성을 기다리는 중"
+        } else {
+            clock.pausedAt = now
+            liveStatus = "일시정지 중"
+        }
+        recordingClock = clock
+        await recordingActivity?.update(ActivityContent(state: clock, staleDate: nil))
     }
 
     func handleAudioInterruption(_ reason: String) async {
@@ -194,14 +227,51 @@ final class Workspace: ObservableObject {
             self.recordingActivity = nil
         }
         active = nil
+        recordingClock = nil
         lockScreenNotice = nil
         finishing = false
         if let interruption { error = interruption }
-        Task {
-            async let drive: Void = uploadAutomatically(meeting.id)
-            if !server.isEmpty && interruption == nil { await analyze(meeting.id) }
-            _ = await drive
+        if interruption == nil && !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            do { try update(meeting.id) { $0.pendingAutomaticAnalysis = true } }
+            catch { self.error = error.localizedDescription }
         }
+        finishInBackground(meeting.id)
+    }
+
+    private func finishInBackground(_ id: UUID) {
+        var work: Task<Void, Never>?
+        var background = UIBackgroundTaskIdentifier.invalid
+        background = UIApplication.shared.beginBackgroundTask(withName: "Finish meeting recording") {
+            work?.cancel()
+            if background != .invalid {
+                UIApplication.shared.endBackgroundTask(background)
+                background = .invalid
+            }
+        }
+        work = Task {
+            defer {
+                if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+            }
+            if meetings.first(where: { $0.id == id })?.pendingAutomaticAnalysis == true {
+                await analyze(id)
+            } else {
+                await uploadAutomatically(id)
+            }
+        }
+    }
+
+    func finishPendingRecordings() async {
+        for id in meetings.filter({ $0.pendingAutomaticAnalysis == true }).map(\.id) {
+            await analyze(id)
+        }
+        let unannounced = meetings.filter { meeting in
+            guard let notified = meeting.notifiedEvents, let events = meeting.analysis?.events else { return false }
+            return events.contains { !notified.contains($0.id) && !meeting.addedEvents.contains($0.id) }
+        }
+        for meeting in unannounced where !analyzing.contains(meeting.id) {
+            await notifyAboutEvents(for: meeting.id)
+        }
+        await uploadPending()
     }
 
     func removeStaleRecordingActivities() async {
@@ -212,14 +282,14 @@ final class Workspace: ObservableObject {
     }
 
     private func showRecordingActivity(for meeting: Meeting) {
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+        guard let recordingClock, ActivityAuthorizationInfo().areActivitiesEnabled else {
             lockScreenNotice = "아이폰 설정에서 실시간 현황을 켜면 잠금 화면에 녹음 시간을 표시합니다."
             return
         }
         do {
             recordingActivity = try Activity.request(
                 attributes: RecordingActivityAttributes(meetingID: meeting.id),
-                content: ActivityContent(state: .init(started: meeting.started), staleDate: nil),
+                content: ActivityContent(state: recordingClock, staleDate: nil),
                 pushType: nil
             )
             lockScreenNotice = nil
@@ -231,11 +301,34 @@ final class Workspace: ObservableObject {
     func analyze(_ id: UUID) async {
         guard let meeting = meetings.first(where: { $0.id == id }), active?.id != id,
               analyzing.insert(id).inserted else { return }
-        defer { analyzing.remove(id) }
         do {
             let result = try await api.analyze(meeting)
-            try update(id) { $0.analysis = result }
-        } catch { self.error = error.localizedDescription }
+            try Task.checkCancellation()
+            try update(id) {
+                $0.analysis = result
+                $0.pendingAutomaticAnalysis = nil
+                if $0.notifiedEvents == nil { $0.notifiedEvents = [] }
+                if ($0.automaticTitle ?? ($0.title == "새 회의")), $0.title != result.title,
+                   let title = result.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    $0.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if $0.uploaded || uploading.contains(id) { $0.driveNameNeedsUpdate = true }
+                }
+            }
+            await notifyAboutEvents(for: id)
+        } catch {
+            if !Task.isCancelled {
+                try? update(id) { $0.pendingAutomaticAnalysis = nil }
+                self.error = error.localizedDescription
+            }
+        }
+        analyzing.remove(id)
+        if !Task.isCancelled {
+            if meetings.first(where: { $0.id == id })?.driveNameNeedsUpdate == true, scopes.contains(Google.drive) {
+                await upload(id)
+            } else {
+                await uploadAutomatically(id)
+            }
+        }
     }
 
     func play(_ meeting: Meeting) async {
@@ -251,12 +344,13 @@ final class Workspace: ObservableObject {
 
     func uploadPending() async {
         guard automaticDrive, scopes.contains(Google.drive) else { return }
-        let pending = meetings.filter { !$0.uploaded && $0.id != active?.id }.map(\.id)
+        let pending = meetings.filter { (!$0.uploaded || $0.driveNameNeedsUpdate == true) && $0.id != active?.id }.map(\.id)
         for id in pending { await upload(id) }
     }
 
     func upload(_ id: UUID) async {
-        guard let meeting = meetings.first(where: { $0.id == id }), !meeting.uploaded, active?.id != id,
+        guard let meeting = meetings.first(where: { $0.id == id }), !meeting.uploaded || meeting.driveNameNeedsUpdate == true,
+              active?.id != id, !analyzing.contains(id), meeting.pendingAutomaticAnalysis != true,
               uploading.insert(id).inserted else { return }
         let previous = uploadTail
         let pending = Task { [weak self] in
@@ -264,8 +358,14 @@ final class Workspace: ObservableObject {
             guard let self else { return }
             defer { self.uploading.remove(id) }
             do {
-                try await Google.upload(meeting)
-                try self.update(id) { $0.uploaded = true }
+                while let current = self.meetings.first(where: { $0.id == id }),
+                      !current.uploaded || current.driveNameNeedsUpdate == true {
+                    try await Google.upload(current)
+                    try self.update(id) {
+                        $0.uploaded = true
+                        $0.driveNameNeedsUpdate = $0.recordingFilename == current.recordingFilename ? nil : true
+                    }
+                }
             } catch { self.error = error.localizedDescription }
         }
         uploadTail = pending
@@ -280,7 +380,38 @@ final class Workspace: ObservableObject {
         do {
             try await Google.create(event, meeting: meeting)
             try update(id) { $0.addedEvents.append(event.id) }
+            CalendarNotifications.remove(meeting: id, event: event.id)
         } catch { self.error = error.localizedDescription }
+    }
+
+    func registerFromNotification(meeting id: UUID, event eventID: String) async {
+        guard let event = meetings.first(where: { $0.id == id })?.analysis?.events.first(where: { $0.id == eventID })
+        else { return }
+        if !scopes.contains(Google.calendar) { await restoreGoogle() }
+        await add(event, meeting: id)
+    }
+
+    func showNotificationSuggestion(meeting id: UUID, event eventID: String) {
+        guard let meeting = meetings.first(where: { $0.id == id }), !meeting.addedEvents.contains(eventID),
+              let event = meeting.analysis?.events.first(where: { $0.id == eventID }) else { return }
+        calendarSuggestion = (id, event)
+    }
+
+    private func notifyAboutEvents(for id: UUID) async {
+        guard let meeting = meetings.first(where: { $0.id == id }), let events = meeting.analysis?.events,
+              notifying.insert(id).inserted
+        else { return }
+        defer { notifying.remove(id) }
+        var notified = meeting.notifiedEvents ?? []
+        for event in events where !meeting.addedEvents.contains(event.id) && !notified.contains(event.id) {
+            if await CalendarNotifications.send(event, meeting: id) {
+                notified.insert(event.id)
+                if meetings.first(where: { $0.id == id })?.addedEvents.contains(event.id) == true {
+                    CalendarNotifications.remove(meeting: id, event: event.id)
+                }
+            }
+        }
+        if notified != (meeting.notifiedEvents ?? []) { try? update(id) { $0.notifiedEvents = notified } }
     }
 
     private func update(_ id: UUID, change: (inout Meeting) -> Void) throws {
