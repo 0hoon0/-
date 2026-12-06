@@ -19,6 +19,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ./meeting-recorder/scripts/ios.sh build
+      - name: Launch on an iPhone simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=meeting-recorder/.build/ios/Build/Products/Debug-iphonesimulator/MeetingRecorder.app
+          simulator="$(xcrun simctl list devices available --json | python3 -c 'import json, sys; devices = json.load(sys.stdin)["devices"]; print(next(d["udid"] for runtime, items in sorted(devices.items(), reverse=True) if ".iOS-" in runtime for d in items if d["name"].startswith("iPhone")))')"
+          xcrun simctl bootstatus "$simulator" -b
+          xcrun simctl install "$simulator" "$app"
+          xcrun simctl launch --terminate-running-process "$simulator" com.meetingrecorder.ios
+          sleep 2
+          xcrun simctl terminate "$simulator" com.meetingrecorder.ios
       - uses: actions/upload-artifact@v4
         with:
           name: MeetingRecorder-simulator

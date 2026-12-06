@@ -257,7 +257,10 @@ struct Detail: View {
         guard let start = parser.date(from: event.start), let end = parser.date(from: event.end) else {
             return event.start + " – " + event.end
         }
-        return DateIntervalFormatter.localizedString(from: start, to: end, dateStyle: .medium, timeStyle: .short)
+        let formatter = DateIntervalFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter.string(from: start, to: end)
     }
 
     private func elapsed(_ time: Double) -> String {
