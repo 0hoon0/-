@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 required=(IOS_DISTRIBUTION_P12_B64 IOS_DISTRIBUTION_P12_PASSWORD IOS_APPSTORE_PROFILE_B64
-          ASC_API_KEY_P8_B64 ASC_API_KEY_ID ASC_ISSUER_ID)
+          IOS_WIDGET_APPSTORE_PROFILE_B64 ASC_API_KEY_P8_B64 ASC_API_KEY_ID ASC_ISSUER_ID)
 for name in "${required[@]}"; do
   if [[ -z "${!name:-}" ]]; then
     echo "Missing TestFlight configuration: $name" >&2
@@ -22,9 +22,11 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/meeting-testflight.XXXXXX")"
 keychain="$tmp/signing.keychain-db"
 installed_profile=""
+installed_widget_profile=""
 cleanup() {
   security delete-keychain "$keychain" >/dev/null 2>&1 || true
   if [[ -n "$installed_profile" ]]; then rm -f "$installed_profile"; fi
+  if [[ -n "$installed_widget_profile" ]]; then rm -f "$installed_widget_profile"; fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -43,10 +45,23 @@ if [[ ! "$profile_id" =~ ^[A-Fa-f0-9-]+$ || "$application" != "$team."* ||
   echo 'Use an App Store provisioning profile for the exact app Bundle ID.' >&2
   exit 2
 fi
-if profile_get :ProvisionedDevices >/dev/null 2>&1 ||
-   [[ "$(profile_get :ProvisionsAllDevices 2>/dev/null || true)" == true ||
-      "$(profile_get :Entitlements:get-task-allow 2>/dev/null || true)" == true ]]; then
-  echo 'Development, Ad Hoc and Enterprise profiles cannot be used for TestFlight.' >&2
+check_app_store_profile() {
+  local plist="$1"
+  if /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "$plist" >/dev/null 2>&1 ||
+     [[ "$(/usr/libexec/PlistBuddy -c 'Print :ProvisionsAllDevices' "$plist" 2>/dev/null || true)" == true ||
+        "$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$plist" 2>/dev/null || true)" == true ]]; then
+    echo 'Development, Ad Hoc and Enterprise profiles cannot be used for TestFlight.' >&2
+    exit 2
+  fi
+}
+check_app_store_profile "$tmp/profile.plist"
+printf '%s' "$IOS_WIDGET_APPSTORE_PROFILE_B64" | base64 -D > "$tmp/widget.mobileprovision"
+security cms -D -i "$tmp/widget.mobileprovision" > "$tmp/widget.plist"
+check_app_store_profile "$tmp/widget.plist"
+widget_profile_id="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$tmp/widget.plist")"
+widget_application="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$tmp/widget.plist")"
+if [[ ! "$widget_profile_id" =~ ^[A-Fa-f0-9-]+$ || "$widget_application" != "$application.RecordingActivityWidget" ]]; then
+  echo 'Use an App Store provisioning profile for the recording widget Bundle ID.' >&2
   exit 2
 fi
 
@@ -54,6 +69,8 @@ profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 mkdir -p "$profiles"
 installed_profile="$profiles/$profile_id.mobileprovision"
 cp "$tmp/app.mobileprovision" "$installed_profile"
+installed_widget_profile="$profiles/$widget_profile_id.mobileprovision"
+cp "$tmp/widget.mobileprovision" "$installed_widget_profile"
 password="$(openssl rand -hex 24)"
 security create-keychain -p "$password" "$keychain"
 security set-keychain-settings -lut 21600 "$keychain"
@@ -69,8 +86,9 @@ fi
 args=(-project "$root/ios/MeetingRecorder.xcodeproj" -scheme MeetingRecorder
       -configuration Release -destination 'generic/platform=iOS'
       -archivePath "$tmp/MeetingRecorder.xcarchive"
-      "DEVELOPMENT_TEAM=$team" "PRODUCT_BUNDLE_IDENTIFIER=$bundle_id"
+      "DEVELOPMENT_TEAM=$team" "RECORDER_BUNDLE_ID=$bundle_id"
       "RECORDER_SIGNING_STYLE=Manual" "RECORDER_PROFILE=$profile_id"
+      "RECORDER_WIDGET_PROFILE=$widget_profile_id"
       "CODE_SIGN_IDENTITY=Apple Distribution"
       "CURRENT_PROJECT_VERSION=$build" "MARKETING_VERSION=$version")
 if [[ -n "${GOOGLE_CLIENT_ID:-}" ]]; then
@@ -94,7 +112,7 @@ cat > "$tmp/export.plist" <<PLIST
   <key>signingStyle</key><string>manual</string>
   <key>signingCertificate</key><string>Apple Distribution</string>
   <key>manageAppVersionAndBuildNumber</key><false/>
-  <key>provisioningProfiles</key><dict><key>$bundle_id</key><string>$profile_id</string></dict>
+  <key>provisioningProfiles</key><dict><key>$bundle_id</key><string>$profile_id</string><key>${bundle_id}.RecordingActivityWidget</key><string>$widget_profile_id</string></dict>
 </dict></plist>
 PLIST
 xcodebuild -exportArchive -archivePath "$tmp/MeetingRecorder.xcarchive" \

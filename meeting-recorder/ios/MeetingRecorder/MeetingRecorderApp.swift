@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import GoogleSignIn
 import SwiftUI
 
@@ -7,6 +8,8 @@ import SwiftUI
 struct MeetingRecorderApp: App {
     @StateObject private var model = Workspace()
     @Environment(\.scenePhase) private var phase
+    @State private var alertMessage = ""
+    @State private var showingError = false
 
     var body: some Scene {
         WindowGroup {
@@ -15,6 +18,7 @@ struct MeetingRecorderApp: App {
                 .preferredColorScheme(.dark)
                 .tint(.mint)
                 .task {
+                    await model.removeStaleRecordingActivities()
                     await model.restoreGoogle()
                     await model.uploadPending()
                 }
@@ -25,16 +29,17 @@ struct MeetingRecorderApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
                     guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                           type == AVAudioSession.InterruptionType.began.rawValue else { return }
-                    model.stop(interruption: "다른 앱 또는 통화가 마이크를 사용해 현재 녹음을 저장했습니다.")
+                    Task { await model.handleAudioInterruption("다른 앱 또는 통화가 마이크를 사용해 현재 녹음을 저장했습니다.") }
                 }
-                .onReceive(NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange)) { _ in
-                    model.stop(interruption: "오디오 입력이 변경되어 현재 녹음을 저장했습니다.")
+                .onReceive(model.$error.compactMap { $0 }.receive(on: DispatchQueue.main)) { message in
+                    alertMessage = message
+                    showingError = true
+                    Task { if model.error == message { model.error = nil } }
                 }
-                .alert("회의록", isPresented: Binding(get: { model.error != nil },
-                                                     set: { if !$0 { model.error = nil } })) {
-                    Button("확인", role: .cancel) { model.error = nil }
+                .alert("회의록", isPresented: $showingError) {
+                    Button("확인", role: .cancel) {}
                 } message: {
-                    Text(model.error ?? "")
+                    Text(alertMessage)
                 }
         }
     }
@@ -112,18 +117,21 @@ struct Home: View {
                 Text(model.active?.title ?? "").font(.title3.bold())
                 Label("화면을 잠가도 녹음이 계속됩니다", systemImage: "lock")
                     .font(.footnote).foregroundStyle(.secondary)
+                if let notice = model.lockScreenNotice {
+                    Text(notice).font(.footnote).foregroundStyle(.secondary)
+                }
             }
             Button {
-                if model.active != nil { model.stop(); title = "" }
+                if model.active != nil { Task { await model.stop(); title = "" } }
                 else { Task { await model.start(title: title, source: source, target: target) } }
             } label: {
-                Label(model.active == nil ? "녹음 시작" : "녹음 종료",
+                Label(model.finishing ? "녹음 저장 중" : (model.active == nil ? "녹음 시작" : "녹음 종료"),
                       systemImage: model.active == nil ? "mic.fill" : "stop.fill").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent).controlSize(.large)
             .tint(model.active == nil ? .mint : .red)
             .foregroundStyle(model.active == nil ? .black : .white)
-            .disabled(model.starting)
+            .disabled(model.starting || model.finishing)
         }
         .padding(20)
         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 24))
@@ -178,12 +186,13 @@ struct Detail: View {
     @EnvironmentObject private var model: Workspace
     let id: UUID
     @State private var pending: MeetingEvent?
+    @State private var showSettings = false
 
     var body: some View {
         if let meeting = model.meetings.first(where: { $0.id == id }) {
             List {
                 Section("녹음 파일") {
-                    Button("재생 / 정지", systemImage: "play.circle") { model.play(meeting) }
+                    Button("재생 / 정지", systemImage: "play.circle") { Task { await model.play(meeting) } }
                     if meeting.uploaded {
                         Label("Google Drive 저장 완료", systemImage: "checkmark.icloud")
                     } else {
@@ -194,6 +203,13 @@ struct Detail: View {
                     if model.uploading.contains(id) { ProgressView("업로드 중") }
                 }
                 if let analysis = meeting.analysis {
+                    if let warnings = analysis.warnings, !warnings.isEmpty {
+                        Section("분석 안내") {
+                            ForEach(Array(warnings.enumerated()), id: \.offset) { Text($0.element) }
+                            Button("분석 다시 시도") { Task { await model.analyze(id) } }
+                                .disabled(model.analyzing.contains(id))
+                        }
+                    }
                     Section("핵심 요약") {
                         if analysis.summary.isEmpty { Text("요약할 대화가 감지되지 않았습니다.") }
                         ForEach(Array(analysis.summary.enumerated()), id: \.offset) { Text($0.element) }
@@ -234,7 +250,11 @@ struct Detail: View {
                     }
                 } else {
                     Section("회의 분석") {
-                        if model.analyzing.contains(id) { ProgressView("화자 분리 및 분석 중") }
+                        if model.server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("화자 분리는 녹음이 끝난 뒤 분석 서버에서 실행합니다. 먼저 HTTPS 서버를 연결하세요.")
+                                .foregroundStyle(.secondary)
+                            Button("분석 서버 연결") { showSettings = true }
+                        } else if model.analyzing.contains(id) { ProgressView("화자 분리 및 분석 중") }
                         else {
                             Button("화자 분리 · 요약 · 번역 시작") { Task { await model.analyze(id) } }
                         }
@@ -242,6 +262,7 @@ struct Detail: View {
                 }
             }
             .navigationTitle(meeting.title)
+            .sheet(isPresented: $showSettings) { SettingsView() }
             .confirmationDialog("이 일정을 등록할까요?", isPresented: Binding(
                 get: { pending != nil }, set: { if !$0 { pending = nil } }
             ), presenting: pending) { event in
@@ -273,25 +294,43 @@ struct SettingsView: View {
     @EnvironmentObject private var model: Workspace
     @Environment(\.dismiss) private var dismiss
     @State private var token = ""
+    @State private var server = ""
+    @State private var automaticDrive = false
     @State private var connecting = false
+    @State private var checkingServer = false
+    @State private var analysisStatus: String?
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("음성 분석 서버") {
-                    TextField("https://…", text: $model.server)
+                    TextField("https://…", text: $server)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .onChange(of: server) { _, _ in
+                            Task { if model.server != server { model.server = server } }
+                        }
                     SecureField("연결 토큰", text: $token).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("토큰 저장") { model.saveToken(token) }
+                    Button("저장 및 연결 확인") {
+                        Task { await checkServer() }
+                    }.disabled(checkingServer)
+                    if checkingServer { ProgressView("분석 서버 확인 중") }
+                    if let analysisStatus { Text(analysisStatus).font(.footnote) }
                     Text("서버 연결 시 오디오가 음성 인식, 번역 및 요약을 위해 전송됩니다.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Google 연결") {
+                    if let problem = Google.configurationIssue {
+                        Text(problem).font(.footnote).foregroundStyle(.secondary)
+                    }
                     connectButton("Google Calendar", scope: Google.calendar, icon: "calendar")
                     connectButton("Google Drive", scope: Google.drive, icon: "externaldrive")
-                    Toggle("녹음 후 Drive에 자동 저장", isOn: $model.automaticDrive)
-                        .onChange(of: model.automaticDrive) { _, enabled in
-                            if enabled { Task { await model.uploadPending() } }
+                    Toggle("녹음 후 Drive에 자동 저장", isOn: $automaticDrive)
+                        .onChange(of: automaticDrive) { _, _ in
+                            Task {
+                                guard model.automaticDrive != automaticDrive else { return }
+                                model.automaticDrive = automaticDrive
+                                if automaticDrive { await model.uploadPending() }
+                            }
                         }
                     Text("회의 녹음 폴더 안에서 녹음 월별로 파일을 정리합니다.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -300,7 +339,25 @@ struct SettingsView: View {
             }
             .navigationTitle("설정")
             .toolbar { Button("완료") { dismiss() } }
-            .onAppear { token = model.token }
+            .onAppear {
+                token = model.token
+                server = model.server
+                automaticDrive = model.automaticDrive
+            }
+        }
+    }
+
+    private func checkServer() async {
+        checkingServer = true
+        analysisStatus = nil
+        defer { checkingServer = false }
+        model.server = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.saveToken(token.trimmingCharacters(in: .whitespacesAndNewlines))
+        do {
+            try await model.checkAnalysisServer()
+            analysisStatus = "분석 서버와 화자 분리 모델에 연결했습니다."
+        } catch {
+            analysisStatus = error.localizedDescription
         }
     }
 
@@ -314,6 +371,6 @@ struct SettingsView: View {
                 Spacer()
                 Text(model.scopes.contains(scope) ? "연결됨" : "연결")
             }
-        }.disabled(connecting || model.scopes.contains(scope))
+        }.disabled(connecting || Google.configurationIssue != nil || model.scopes.contains(scope))
     }
 }

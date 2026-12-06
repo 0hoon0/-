@@ -23,6 +23,7 @@ struct Analysis: Codable {
     var actions: [String]
     var events: [MeetingEvent]
     var translation: String
+    var warnings: [String]?
 }
 
 struct Meeting: Codable, Identifiable {
@@ -52,16 +53,81 @@ struct AppError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-final class AudioCapture {
+// AVAudioSession calls can block while iOS configures the hardware.
+final class AudioDevice {
+    private let queue = DispatchQueue(label: "com.meetingrecorder.audio-device", qos: .userInitiated)
+    private var capture: AudioCapture?
+    private var player: AVAudioPlayer?
+
+    func start(at url: URL, chunk: @escaping (Data) -> Void,
+               failure: @escaping (Error) -> Void, routeChanged: @escaping () -> Void) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    self.player?.stop()
+                    self.player = nil
+                    let capture = AudioCapture()
+                    try capture.start(at: url, chunk: chunk, failure: failure, routeChanged: routeChanged)
+                    self.capture = capture
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func stop() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.capture?.stop()
+                self.capture = nil
+                continuation.resume()
+            }
+        }
+    }
+
+    func play(_ url: URL) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    try self.togglePlayback(url)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func togglePlayback(_ url: URL) throws {
+        guard capture == nil else { return }
+        if let player, player.isPlaying, player.url == url {
+            player.stop()
+            return
+        }
+        player?.stop()
+        try AVAudioSession.sharedInstance().setCategory(.playback)
+        let player = try AVAudioPlayer(contentsOf: url)
+        guard player.play() else { throw AppError("녹음을 재생할 수 없습니다.") }
+        self.player = player
+    }
+}
+
+private final class AudioCapture {
     private let engine = AVAudioEngine()
     private let lock = NSLock()
     private var file: AVAudioFile?
     private var samples = Data()
     private var samplePhase = 0.0
+    private var configurationObserver: NSObjectProtocol?
 
-    func start(at url: URL, chunk: @escaping (Data) -> Void, failure: @escaping (Error) -> Void) throws {
+    func start(at url: URL, chunk: @escaping (Data) -> Void,
+               failure: @escaping (Error) -> Void, routeChanged: @escaping () -> Void) throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+        // The legacy allowBluetooth and current allowBluetoothHFP names use the same SDK flag.
+        let bluetoothHeadsetInput = AVAudioSession.CategoryOptions(rawValue: 1 << 2)
+        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, bluetoothHeadsetInput])
         try session.setActive(true)
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -85,6 +151,9 @@ final class AudioCapture {
             tapped = true
             engine.prepare()
             try engine.start()
+            configurationObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+            ) { _ in routeChanged() }
         } catch {
             if tapped { input.removeTap(onBus: 0) }
             file = nil
@@ -121,6 +190,10 @@ final class AudioCapture {
     }
 
     func stop() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
         lock.lock()

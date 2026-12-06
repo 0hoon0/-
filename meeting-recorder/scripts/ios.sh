@@ -20,7 +20,7 @@ build_dir="$root/.build/ios"
 bundle_id="${BUNDLE_ID:-com.meetingrecorder.ios}"
 args=(-project "$root/ios/MeetingRecorder.xcodeproj" -scheme MeetingRecorder
       -configuration Debug -derivedDataPath "$build_dir"
-      "PRODUCT_BUNDLE_IDENTIFIER=$bundle_id")
+      "RECORDER_BUNDLE_ID=$bundle_id")
 if [[ -n "${GOOGLE_CLIENT_ID:-}" ]]; then
   case "$GOOGLE_CLIENT_ID" in
     *.apps.googleusercontent.com)

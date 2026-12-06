@@ -1,3 +1,4 @@
+import ActivityKit
 import AVFoundation
 import GoogleSignIn
 import SwiftUI
@@ -9,6 +10,8 @@ final class Workspace: ObservableObject {
     @Published private(set) var active: Meeting?
     @Published private(set) var lines: [LiveLine] = []
     @Published private(set) var starting = false
+    @Published private(set) var finishing = false
+    @Published private(set) var lockScreenNotice: String?
     @Published private(set) var analyzing: Set<UUID> = []
     @Published private(set) var uploading: Set<UUID> = []
     @Published private(set) var adding: Set<String> = []
@@ -23,14 +26,20 @@ final class Workspace: ObservableObject {
         didSet { UserDefaults.standard.set(automaticDrive, forKey: "automaticDrive") }
     }
 
-    private var capture: AudioCapture?
+    private let audio = AudioDevice()
+    private var recordingActivity: Activity<RecordingActivityAttributes>?
     private var live: Task<Void, Never>?
-    private var player: AVAudioPlayer?
+    private var startingRecording: UUID?
+    private var startupInterruption: String?
     private var uploadTail: Task<Void, Never>?
     private var indexReadable = true
     private var api: API { API(base: server, token: token) }
 
     init() {
+        RecordingActivityControl.stop = { [weak self] id in
+            guard let self, self.active?.id == id else { return }
+            await self.stop()
+        }
         do {
             try FileManager.default.createDirectory(at: Meeting.directory, withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
@@ -48,7 +57,12 @@ final class Workspace: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
 
+    func checkAnalysisServer() async throws {
+        try await api.check()
+    }
+
     func restoreGoogle() async {
+        guard Google.configurationIssue == nil else { return }
         if GIDSignIn.sharedInstance.hasPreviousSignIn() {
             _ = try? await GIDSignIn.sharedInstance.restorePreviousSignIn()
         }
@@ -58,7 +72,10 @@ final class Workspace: ObservableObject {
     func connect(_ scope: String) async {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive }),
-              var presenter = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else { return }
+              var presenter = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            error = "Google 로그인 화면을 열 수 없습니다. 앱을 다시 열고 연결을 시도하세요."
+            return
+        }
         while let next = presenter.presentedViewController { presenter = next }
         do {
             try await Google.connect(scope, presenter: presenter)
@@ -79,22 +96,26 @@ final class Workspace: ObservableObject {
     func start(title: String, source: String, target: String) async {
         guard active == nil, !starting, indexReadable else { return }
         starting = true
-        defer { starting = false }
+        defer {
+            starting = false
+            startingRecording = nil
+            startupInterruption = nil
+        }
         guard await AVAudioApplication.requestRecordPermission() else {
             error = "아이폰 설정에서 회의록의 마이크 권한을 허용하세요."
             return
         }
-        player?.stop()
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let meeting = Meeting(title: cleaned.isEmpty ? "새 회의" : cleaned, source: source, target: target)
-        let recorder = AudioCapture()
+        startingRecording = meeting.id
         let stream = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(5))
         let service = api
         let liveEnabled = !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         lines = []
         liveStatus = liveEnabled ? "음성을 기다리는 중" : "로컬 녹음 · 분석 서버를 연결하면 실시간 자막을 볼 수 있습니다."
+        var audioStarted = false
         do {
-            try recorder.start(at: meeting.file, chunk: { audio in
+            try await audio.start(at: meeting.file, chunk: { [weak self] audio in
                 guard liveEnabled else { return }
                 if case .dropped = stream.continuation.yield(audio) {
                     Task { @MainActor [weak self] in
@@ -103,25 +124,32 @@ final class Workspace: ObservableObject {
                     }
                 }
             }, failure: { [weak self] error in
-                Task { @MainActor in
-                    guard let self, self.active?.id == meeting.id else { return }
-                    self.stop(interruption: "녹음 저장 오류: " + error.localizedDescription)
+                Task { @MainActor [weak self] in
+                    await self?.interruptRecording(meeting.id, reason: "녹음 저장 오류: " + error.localizedDescription)
+                }
+            }, routeChanged: { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.interruptRecording(meeting.id, reason: "오디오 입력이 변경되어 현재 녹음을 저장했습니다.")
                 }
             })
-            meetings.insert(meeting, at: 0)
-            try persist()
-            capture = recorder
+            audioStarted = true
+            let updated = [meeting] + meetings
+            try persist(updated)
+            meetings = updated
             active = meeting
         } catch {
-            if meetings.first?.id == meeting.id {
-                recorder.stop()
-                meetings.removeFirst()
-            }
+            if audioStarted { await audio.stop() }
             stream.continuation.finish()
             try? FileManager.default.removeItem(at: meeting.file)
             self.error = error.localizedDescription
             return
         }
+        if let startupInterruption {
+            stream.continuation.finish()
+            await stop(interruption: startupInterruption)
+            return
+        }
+        showRecordingActivity(for: meeting)
         live = Task { [weak self] in
             defer { stream.continuation.finish() }
             for await audio in stream.stream {
@@ -142,18 +170,61 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func stop(interruption: String? = nil) {
-        guard let meeting = active else { return }
-        active = nil
+    func handleAudioInterruption(_ reason: String) async {
+        guard let id = active?.id ?? startingRecording else { return }
+        await interruptRecording(id, reason: reason)
+    }
+
+    private func interruptRecording(_ id: UUID, reason: String) async {
+        if active?.id == id {
+            await stop(interruption: reason)
+        } else if startingRecording == id {
+            startupInterruption = reason
+        }
+    }
+
+    func stop(interruption: String? = nil) async {
+        guard let meeting = active, !finishing else { return }
+        finishing = true
         live?.cancel()
         live = nil
-        capture?.stop()
-        capture = nil
+        await audio.stop()
+        if let recordingActivity {
+            await recordingActivity.end(nil, dismissalPolicy: .immediate)
+            self.recordingActivity = nil
+        }
+        active = nil
+        lockScreenNotice = nil
+        finishing = false
         if let interruption { error = interruption }
         Task {
             async let drive: Void = uploadAutomatically(meeting.id)
             if !server.isEmpty && interruption == nil { await analyze(meeting.id) }
             _ = await drive
+        }
+    }
+
+    func removeStaleRecordingActivities() async {
+        let activeID = active?.id
+        for activity in Activity<RecordingActivityAttributes>.activities where activity.attributes.meetingID != activeID {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+    }
+
+    private func showRecordingActivity(for meeting: Meeting) {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            lockScreenNotice = "아이폰 설정에서 실시간 현황을 켜면 잠금 화면에 녹음 시간을 표시합니다."
+            return
+        }
+        do {
+            recordingActivity = try Activity.request(
+                attributes: RecordingActivityAttributes(meetingID: meeting.id),
+                content: ActivityContent(state: .init(started: meeting.started), staleDate: nil),
+                pushType: nil
+            )
+            lockScreenNotice = nil
+        } catch {
+            lockScreenNotice = "잠금 화면에 녹음 상태를 표시할 수 없습니다. 녹음은 계속됩니다."
         }
     }
 
@@ -167,15 +238,10 @@ final class Workspace: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    func play(_ meeting: Meeting) {
-        guard active == nil else { return }
-        do {
-            if player?.isPlaying == true, player?.url == meeting.file { player?.stop(); return }
-            player?.stop()
-            try AVAudioSession.sharedInstance().setCategory(.playback)
-            player = try AVAudioPlayer(contentsOf: meeting.file)
-            if player?.play() != true { throw AppError("녹음을 재생할 수 없습니다.") }
-        } catch { self.error = error.localizedDescription }
+    func play(_ meeting: Meeting) async {
+        guard active == nil, !starting else { return }
+        do { try await audio.play(meeting.file) }
+        catch { self.error = error.localizedDescription }
     }
 
     private func uploadAutomatically(_ id: UUID) async {

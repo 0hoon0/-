@@ -39,6 +39,14 @@ struct API {
     let base: String
     let token: String
 
+    func check() async throws {
+        struct Readiness: Decodable { let ok: Bool }
+        var request = URLRequest(url: try endpoint("ready"), timeoutInterval: 15)
+        authorize(&request)
+        let result: Readiness = try decode(await URLSession.shared.data(for: request))
+        guard result.ok else { throw AppError("분석 서버가 아직 준비되지 않았습니다.") }
+    }
+
     func live(_ audio: Data, meeting: Meeting) async throws -> LiveLine {
         let request = try request("live", meeting: meeting, mime: "audio/wav")
         return try decode(await URLSession.shared.upload(for: request, from: audio))
@@ -54,12 +62,9 @@ struct API {
     }
 
     private func request(_ route: String, meeting: Meeting, mime: String) throws -> URLRequest {
-        guard var url = URL(string: base.trimmingCharacters(in: .whitespacesAndNewlines)),
-              url.scheme == "https", url.host != nil, url.user == nil, url.password == nil else {
-            throw AppError("설정에서 HTTPS 분석 서버 주소를 입력하세요.")
+        guard var parts = URLComponents(url: try endpoint(route), resolvingAgainstBaseURL: false) else {
+            throw AppError("분석 서버 주소가 올바르지 않습니다.")
         }
-        url.append(path: route)
-        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         parts.queryItems = [
             .init(name: "source", value: meeting.source), .init(name: "target", value: meeting.target),
             .init(name: "at", value: ISO8601DateFormatter().string(from: meeting.started)),
@@ -69,8 +74,22 @@ struct API {
         var request = URLRequest(url: endpoint, timeoutInterval: route == "live" ? 45 : 1_800)
         request.httpMethod = "POST"
         request.setValue(mime, forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+        authorize(&request)
         return request
+    }
+
+    private func endpoint(_ route: String) throws -> URL {
+        guard var url = URL(string: base.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil else {
+            throw AppError("설정에서 HTTPS 분석 서버 주소를 입력하세요.")
+        }
+        url.append(path: route)
+        return url
+    }
+
+    private func authorize(_ request: inout URLRequest) {
+        if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
     }
 
     private func decode<T: Decodable>(_ result: (Data, URLResponse)) throws -> T {
@@ -88,17 +107,32 @@ enum Google {
     static let drive = "https://www.googleapis.com/auth/drive.file"
     static let calendar = "https://www.googleapis.com/auth/calendar.events"
 
-    static func connect(_ scope: String, presenter: UIViewController) async throws {
-        guard let client = Bundle.main.object(forInfoDictionaryKey: "GIDClientID") as? String,
-              client.hasSuffix(".apps.googleusercontent.com") else {
-            throw AppError("Xcode 빌드 설정에 Google iOS OAuth 클라이언트를 등록하세요.")
+    static var configurationIssue: String? {
+        let bundle = Bundle.main
+        let suffix = ".apps.googleusercontent.com"
+        guard let client = bundle.object(forInfoDictionaryKey: "GIDClientID") as? String,
+              client.hasSuffix(suffix), client.count > suffix.count else {
+            return "이 앱에 Google 클라이언트 ID가 없습니다. Google 설정이 포함된 프로젝트에서 아이폰으로 다시 설치하세요."
         }
+        let callback = "com.googleusercontent.apps." + String(client.dropLast(suffix.count))
+        let types = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] ?? []
+        guard types.contains(where: { ($0["CFBundleURLSchemes"] as? [String])?.contains(callback) == true }) else {
+            return "Google 로그인 콜백 설정이 맞지 않습니다. Google 설정이 포함된 프로젝트에서 다시 설치하세요."
+        }
+        return nil
+    }
+
+    static func connect(_ scope: String, presenter: UIViewController) async throws {
+        if let issue = configurationIssue { throw AppError(issue) }
         if let user = GIDSignIn.sharedInstance.currentUser {
             if user.grantedScopes?.contains(scope) != true {
                 _ = try await user.addScopes([scope], presenting: presenter)
             }
         } else {
             _ = try await GIDSignIn.sharedInstance.signIn(withPresenting: presenter, hint: nil, additionalScopes: [scope])
+        }
+        guard GIDSignIn.sharedInstance.currentUser?.grantedScopes?.contains(scope) == true else {
+            throw AppError("Google 권한이 허용되지 않았습니다. 다시 연결하고 권한 요청을 확인하세요.")
         }
     }
 

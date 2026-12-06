@@ -25,6 +25,10 @@ jobs:
           app=meeting-recorder/.build/iphoneos/Build/Products/Release-iphoneos/MeetingRecorder.app
           xcrun lipo "$app/MeetingRecorder" -verify_arch arm64
           test "$(/usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$app/Info.plist")" = audio
+          test "$(/usr/libexec/PlistBuddy -c 'Print :NSSupportsLiveActivities' "$app/Info.plist")" = true
+          widget="$app/PlugIns/RecordingActivityWidget.appex"
+          xcrun lipo "$widget/RecordingActivityWidget" -verify_arch arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$widget/Info.plist")" = com.apple.widgetkit-extension
           ditto -c -k --keepParent "$app" MeetingRecorder-iPhone-unsigned.zip
       - uses: actions/upload-artifact@v4
         with:
